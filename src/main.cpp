@@ -46,6 +46,16 @@ constexpr const char *AP_SSID = "EFA_ROBOT";
 constexpr const char *AP_PASSWORD = "12345678"; // min 8 chars
 constexpr uint16_t UDP_PORT = 4210;
 constexpr uint16_t UDP_PACKET_MAX = 64;
+constexpr uint16_t BATTERY_TELEMETRY_INTERVAL_MS = 2000;
+
+// Mesure batterie (pack Li-ion 2S) via diviseur: R1=20k (haut), R2=10k (bas)
+constexpr uint8_t BATTERY_ADC_PIN = 34;
+constexpr float ADC_REF_VOLTAGE = 3.3f;
+constexpr uint16_t ADC_MAX_READING = 4095;
+constexpr float BATTERY_DIVIDER_RATIO = 3.0f; // (R1 + R2) / R2 = 30k/10k
+constexpr float BATTERY_EMPTY_VOLTAGE = 6.0f; // 3.0V/cellule
+constexpr float BATTERY_FULL_VOLTAGE = 8.4f;  // 4.2V/cellule
+constexpr uint8_t BATTERY_AVG_SAMPLES = 12;
 
 enum MotorIndex : uint8_t {
   FRONT_LEFT = 0,
@@ -77,7 +87,49 @@ bool connectionBlinkActive = false;
 bool blinkStateOn = false;
 bool controllerConnected = false;
 unsigned long lastBlinkToggleMs = 0;
+unsigned long lastBatteryTelemetryMs = 0;
 constexpr uint16_t CONNECTION_BLINK_MS = 180;
+IPAddress lastControllerIp;
+uint16_t lastControllerPort = 0;
+
+float readBatteryVoltage() {
+  uint32_t adcSum = 0;
+  for (uint8_t i = 0; i < BATTERY_AVG_SAMPLES; ++i) {
+    adcSum += static_cast<uint32_t>(analogRead(BATTERY_ADC_PIN));
+    delayMicroseconds(350);
+  }
+
+  const float adcAverage = static_cast<float>(adcSum) / BATTERY_AVG_SAMPLES;
+  const float adcVoltage = (adcAverage / ADC_MAX_READING) * ADC_REF_VOLTAGE;
+  return adcVoltage * BATTERY_DIVIDER_RATIO;
+}
+
+uint8_t batteryVoltageToPercent(float batteryVoltage) {
+  const float clampedVoltage =
+      constrain(batteryVoltage, BATTERY_EMPTY_VOLTAGE, BATTERY_FULL_VOLTAGE);
+  const float percentFloat =
+      ((clampedVoltage - BATTERY_EMPTY_VOLTAGE) * 100.0f) /
+      (BATTERY_FULL_VOLTAGE - BATTERY_EMPTY_VOLTAGE);
+  return static_cast<uint8_t>(percentFloat + 0.5f);
+}
+
+void sendBatteryTelemetryTo(const IPAddress &ip, uint16_t port) {
+  if (port == 0) {
+    return;
+  }
+
+  const float batteryVoltage = readBatteryVoltage();
+  const uint8_t batteryPercent = batteryVoltageToPercent(batteryVoltage);
+
+  char payload[48];
+  snprintf(payload, sizeof(payload), "BAT:%u,V:%.2f", batteryPercent, batteryVoltage);
+
+  udp.beginPacket(ip, port);
+  udp.write(reinterpret_cast<const uint8_t *>(payload), strlen(payload));
+  udp.endPacket();
+
+  Serial.printf("Telemetry -> %s:%u | %s\n", ip.toString().c_str(), port, payload);
+}
 
 uint8_t computeInnerWheelSpeed(uint8_t speed, uint8_t turnRatePct) {
   const uint8_t clampedTurn = constrain(turnRatePct, 0, 100);
@@ -326,6 +378,7 @@ void printUdpCommandHelp() {
   Serial.println("  O / CONN -> connexion etablie (stop clignotement)");
   Serial.println("  Tant que O/CONN n'est pas recu, les autres commandes sont ignorees");
   Serial.println("  Vxxx -> vitesse 0..255 (ex: V180)");
+  Serial.println("  P  -> envoi immediat batterie (BAT:x,V:y.yy)");
   Serial.println("  ?  -> aide");
 }
 
@@ -424,6 +477,9 @@ void handleUdpCommand(const char *cmdRaw) {
     Serial.printf("Vitesse definie: %u\n", currentSpeed);
     break;
   }
+  case 'P':
+    sendBatteryTelemetryTo(lastControllerIp, lastControllerPort);
+    break;
   case '?':
     printUdpCommandHelp();
     break;
@@ -526,6 +582,8 @@ void setup() {
 
   pinMode(LED_1_PIN, OUTPUT);
   pinMode(LED_2_PIN, OUTPUT);
+  pinMode(BATTERY_ADC_PIN, INPUT);
+  analogSetPinAttenuation(BATTERY_ADC_PIN, ADC_11db);
   digitalWrite(LED_1_PIN, LOW);
   digitalWrite(LED_2_PIN, LOW);
 
@@ -540,15 +598,22 @@ void loop() {
   updateConnectionBlink();
 
   const int packetSize = udp.parsePacket();
-  if (packetSize <= 0) {
-    return;
+  if (packetSize > 0) {
+    lastControllerIp = udp.remoteIP();
+    lastControllerPort = udp.remotePort();
+
+    const int n = udp.read(udpBuffer, UDP_PACKET_MAX - 1);
+    if (n > 0) {
+      udpBuffer[n] = '\0';
+      handleUdpCommand(udpBuffer);
+    }
   }
 
-  const int n = udp.read(udpBuffer, UDP_PACKET_MAX - 1);
-  if (n <= 0) {
-    return;
+  // Telemetrie reguliere vers l'application connectee.
+  const unsigned long now = millis();
+  if (controllerConnected && lastControllerPort != 0 &&
+      (now - lastBatteryTelemetryMs >= BATTERY_TELEMETRY_INTERVAL_MS)) {
+    sendBatteryTelemetryTo(lastControllerIp, lastControllerPort);
+    lastBatteryTelemetryMs = now;
   }
-  udpBuffer[n] = '\0';
-
-  handleUdpCommand(udpBuffer);
 }
